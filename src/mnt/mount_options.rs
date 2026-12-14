@@ -55,8 +55,9 @@ pub struct Config {
     pub io_uring_rings: Option<usize>,
     /// Entries registered per kernel queue and ring when `io_uring` is set. Default 8, at
     /// least 1. At most this many requests from one CPU are in flight in the filesystem at a
-    /// time; the kernel queues the rest until an entry is committed, so size it for the
-    /// concurrency of a filesystem that replies asynchronously, not only for memory.
+    /// time (up to `io_uring_queue_max_depth` when that is larger); the kernel queues the rest
+    /// until an entry is committed, so size it for the concurrency of a filesystem that
+    /// replies asynchronously, not only for memory.
     ///
     /// Each entry reserves `PAGE_SIZE + max(8192, max_write, max_pages * PAGE_SIZE)` bytes of
     /// address space, where `max_write` and `max_pages` are what `Filesystem::init` negotiated
@@ -64,13 +65,32 @@ pub struct Config {
     /// 16 MiB per entry, times this depth, times the number of possible CPUs. The memory is
     /// reserved with `MAP_NORESERVE` and only becomes resident as requests use it, but pages a
     /// request or reply touched are never returned, so a filesystem's resident memory can grow
-    /// to `online CPUs x depth x max_write` under a client that keeps every entry busy. On a
-    /// mount other users can reach (`allow_other`), lower `max_write` or the depth accordingly.
+    /// to `online CPUs x depth x max_write` under a client that keeps every entry busy, with
+    /// `io_uring_queue_max_depth` in place of the depth when queues grow. On a mount other
+    /// users can reach (`allow_other`), lower `max_write`, the depth or the cap accordingly.
     ///
     /// The queues of one ring times the depth must fit io_uring's largest ring, 32768 entries
     /// (73 per queue on a 448-CPU machine with one ring); a larger product falls back to
     /// `/dev/fuse` with a warning.
     pub io_uring_queue_depth: u32,
+    /// Entries a kernel queue may grow to when `io_uring` is set; `None` (the default) keeps
+    /// every queue at `io_uring_queue_depth`. For a filesystem that holds requests unanswered
+    /// for long, which on a fixed depth leaves every other request from that CPU waiting once
+    /// all of its queue's entries are held. `Session::new` refuses a value below the depth,
+    /// and one above it unless the depth is at least 4.
+    ///
+    /// A queue grows, by up to `io_uring_queue_depth` entries at a time, when requests
+    /// arriving together leave fewer than half its depth free, so a burst can grow a queue
+    /// even if each of its requests is answered at once. Size the depth to at least twice the
+    /// requests a CPU keeps unanswered or sends at once in ordinary use. The kernel never
+    /// hands a request it already queued to an entry added later, so a burst larger than the
+    /// free entries still waits, until a request of that queue is answered. A queue that
+    /// fails to grow keeps its size.
+    ///
+    /// Added entries reserve memory and address space as the initial ones do, for the life of
+    /// the session. The queues of one ring times this value must fit io_uring's 32768
+    /// entries; a larger product falls back to `/dev/fuse` with a warning.
+    pub io_uring_queue_max_depth: Option<u32>,
     /// Whether to pin each ring's thread to the CPU whose queue it serves, when there is a ring
     /// per possible CPU (default `true`; otherwise rings are never pinned). Threads and
     /// processes a callback starts inherit its thread's CPU set, so a filesystem that starts
@@ -88,6 +108,7 @@ impl Default for Config {
             io_uring: false,
             io_uring_rings: None,
             io_uring_queue_depth: 8,
+            io_uring_queue_max_depth: None,
             io_uring_pin: true,
         }
     }
@@ -459,6 +480,7 @@ mod test {
         assert!(!config.io_uring);
         assert_eq!(config.io_uring_rings, None);
         assert_eq!(config.io_uring_queue_depth, 8);
+        assert_eq!(config.io_uring_queue_max_depth, None);
         assert!(config.mount_options.is_empty());
         assert_eq!(config.acl, SessionACL::Owner);
         assert_eq!(config.n_threads, None);

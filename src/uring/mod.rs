@@ -65,12 +65,14 @@ impl fmt::Debug for RingSet {
 impl RingSet {
     /// Opens the io_urings of `min(n_threads, queues)` rings over every possible CPU's queue,
     /// reserves their buffers and spawns their parked threads. The error text names what
-    /// failed, for the session's fallback warning.
+    /// failed, for the session's fallback warning. Each queue starts with `depth` entries and
+    /// may grow to `max_depth`.
     pub(crate) fn new(
         device: Arc<DevFuse>,
         mounted: bool,
         n_threads: usize,
         depth: u32,
+        max_depth: u32,
         payload_cap: usize,
         pin: bool,
     ) -> io::Result<Self> {
@@ -78,14 +80,19 @@ impl RingSet {
             io::Error::other(format!("the possible CPU count is unknown ({err})"))
         })?;
         let rings = partition(n_queues, n_threads);
+        let max_depth = max_depth.max(depth);
         // Beyond the largest ring the completion queue overflows and fetches can be lost
         let largest = rings.iter().map(Vec::len).max().unwrap_or(0);
-        let entries = largest.checked_mul(depth as usize).unwrap_or(usize::MAX);
-        if entries > IORING_MAX_ENTRIES {
-            return Err(io::Error::other(format!(
-                "{largest} queues x depth {depth} exceed the {IORING_MAX_ENTRIES} entries an \
-                 io_uring holds (lower io_uring_queue_depth or raise io_uring_rings)"
-            )));
+        for (depth, name) in [
+            (depth, "io_uring_queue_depth"),
+            (max_depth, "io_uring_queue_max_depth"),
+        ] {
+            if largest.saturating_mul(depth as usize) > IORING_MAX_ENTRIES {
+                return Err(io::Error::other(format!(
+                    "{largest} queues x depth {depth} exceed the {IORING_MAX_ENTRIES} entries an \
+                     io_uring holds (lower {name} or raise io_uring_rings)"
+                )));
+            }
         }
         let mut set = Self {
             rings: Vec::new(),
@@ -101,11 +108,21 @@ impl RingSet {
         let mut bodies = Vec::new();
         for (index, qids) in rings.into_iter().enumerate() {
             let cpu = pinned.then(|| qids[0]);
-            // The cheapest and likeliest refusal (a sandbox without io_uring) comes first
-            let (sq, cq) = ring_sizes(qids.len() * depth as usize);
+            // The cheapest and likeliest refusal (a sandbox without io_uring) comes first. The
+            // SQ only batches submissions; the CQ holds a CQE for every entry the ring may grow to
+            let (sq, _) = ring_sizes(qids.len() * depth as usize);
+            let (_, cq) = ring_sizes(qids.len() * max_depth as usize);
             let io = RingIo::open(sq, cq)
                 .map_err(|err| io::Error::other(format!("io_uring_setup failed ({err})")))?;
-            let ring = Ring::new(index, mounted, device.clone(), &qids, depth, payload_cap)?;
+            let ring = Ring::new(
+                index,
+                mounted,
+                device.clone(),
+                &qids,
+                depth,
+                max_depth,
+                payload_cap,
+            )?;
             let (go_tx, go_rx) = mpsc::channel();
             let (registered_tx, registered_rx) = mpsc::channel();
             let (handler_tx, handler_rx) = mpsc::channel();
@@ -127,7 +144,7 @@ impl RingSet {
             .map_err(|err| io::Error::other(format!("creating the ring threads failed ({err})")))?;
         debug!(
             "io_uring: {n_queues} queues over {} rings, depth {depth}, payload {payload_cap} \
-             bytes per entry, {} bytes reserved",
+             bytes per entry, {} bytes reserved, up to {max_depth} entries per queue",
             set.rings.len(),
             set.rings.iter().map(|r| r.reserved_bytes()).sum::<usize>()
         );
@@ -343,13 +360,39 @@ mod test {
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192, true).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, depth, 8192, true).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, true).is_err());
+        assert!(
+            err.to_string().contains("lower io_uring_queue_depth"),
+            "{err}"
+        );
+        // The cap a queue may grow to must fit as well
+        let err = RingSet::new(device.clone(), true, 1, 1, depth, 8192, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with(&format!("{queues} queues x depth {depth} exceed")),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("lower io_uring_queue_max_depth"),
+            "{err}"
+        );
+        // A depth too large on its own is named as such, whatever the cap
+        let err = RingSet::new(device.clone(), true, 1, depth, depth + 1, 8192, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with(&format!("{queues} queues x depth {depth} exceed")),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("lower io_uring_queue_depth"),
+            "{err}"
+        );
+        assert!(RingSet::new(device, true, 1, u32::MAX, u32::MAX, 8192, true).is_err());
     }
 
     #[test]

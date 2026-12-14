@@ -19,6 +19,10 @@
   `Config::io_uring_rings` so ring count can be sized separately from `/dev/fuse` fallback
   `n_threads`, and `Session::io_uring_rings()`, the number of rings serving a session, 0 over
   `/dev/fuse`
+* Add `Config::io_uring_queue_max_depth` (default: `io_uring_queue_depth`, no growth). Above the
+  depth, a queue registers more entries while its requests are held unanswered, so a filesystem
+  that holds requests for long no longer stalls every other request from that CPU until the cap.
+  Needs `io_uring_queue_depth` of at least 4; a queue that fails to grow keeps its size
 
 ## 0.19.0 - 2026-11-20
 

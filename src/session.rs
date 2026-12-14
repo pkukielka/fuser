@@ -558,6 +558,9 @@ impl<FS: Filesystem> Session<FS> {
             self.mount.mount.lock().is_some(),
             n_rings,
             self.config.io_uring_queue_depth,
+            self.config
+                .io_uring_queue_max_depth
+                .unwrap_or(self.config.io_uring_queue_depth),
             payload_cap,
             self.config.io_uring_pin,
         )
@@ -628,6 +631,27 @@ fn validate_transport(config: &Config) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "io_uring_rings must be at least 1",
+        ));
+    }
+    if config
+        .io_uring_queue_max_depth
+        .is_some_and(|max| max < config.io_uring_queue_depth)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_queue_max_depth must be at least io_uring_queue_depth",
+        ));
+    }
+    // A queue grows once fewer than depth / 2 entries would be free: ahead of need, with one
+    // still free, only from a depth of 4
+    if config
+        .io_uring_queue_max_depth
+        .is_some_and(|max| max > config.io_uring_queue_depth)
+        && config.io_uring_queue_depth < 4
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "io_uring_queue_max_depth above io_uring_queue_depth needs a depth of at least 4",
         ));
     }
     Ok(())
@@ -3344,6 +3368,47 @@ mod uring_test {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.to_string(), "io_uring_rings must be at least 1");
+        let err = validate_transport(&Config {
+            io_uring_queue_depth: 4,
+            io_uring_queue_max_depth: Some(3),
+            ..ring_config()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "io_uring_queue_max_depth must be at least io_uring_queue_depth"
+        );
+        let err = validate_transport(&Config {
+            io_uring_queue_depth: 3,
+            io_uring_queue_max_depth: Some(4),
+            ..ring_config()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            "io_uring_queue_max_depth above io_uring_queue_depth needs a depth of at least 4"
+        );
+        for (depth, max) in [(1, 1), (3, 3), (4, 5)] {
+            assert!(
+                validate_transport(&Config {
+                    io_uring_queue_depth: depth,
+                    io_uring_queue_max_depth: Some(max),
+                    ..ring_config()
+                })
+                .is_ok()
+            );
+        }
+        // Like the depth, the cap is only checked once io_uring is enabled
+        assert!(
+            validate_transport(&Config {
+                io_uring_queue_depth: 4,
+                io_uring_queue_max_depth: Some(1),
+                ..Config::default()
+            })
+            .is_ok()
+        );
         // The thread count is checked for both transports alike
         let err = validate_transport(&Config {
             n_threads: Some(0),
@@ -4246,6 +4311,111 @@ mod uring_test {
             libc::CPU_SET(cpu, &mut set);
             libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0
         }
+    }
+
+    /// Held requests cost a queue entries rather than service: the queue of the CPU they come
+    /// from grows ahead of them, and only at its cap does the next request wait for a reply
+    #[test]
+    fn held_requests_grow_their_queue_up_to_the_cap() {
+        let _serial = serial();
+        if let Some(why) = uring_unavailable() {
+            eprintln!("skipping held_requests_grow_their_queue_up_to_the_cap: {why}");
+            return;
+        }
+        let Some(cpu) = (0..libc::CPU_SETSIZE as usize)
+            .find(|&cpu| thread::spawn(move || pin_to_cpu(cpu)).join().unwrap())
+        else {
+            eprintln!("skipping held_requests_grow_their_queue_up_to_the_cap: no CPU to pin to");
+            return;
+        };
+        let m = Mounted::new();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let fs = RingFs {
+            hold_getattr: Some(held.clone()),
+            ..RingFs::default()
+        };
+        let config = Config {
+            io_uring_queue_depth: 4,
+            io_uring_queue_max_depth: Some(12),
+            ..ring_config()
+        };
+        let bg = m.session(fs, &config).spawn().unwrap();
+
+        /// Answers what is still held when the test ends, even by a panic, since a held
+        /// request would leave its thread, and so the test binary, unkillable. A failed test
+        /// may also leave a request queued in the kernel, which only an abort ends
+        struct Release(Arc<Mutex<Vec<ReplyAttr>>>, Option<std::path::PathBuf>);
+        impl Release {
+            fn one(&self) {
+                let reply = self.0.lock().pop().unwrap();
+                reply.attr(&Duration::ZERO, &RingFs::attr(INodeNo::ROOT));
+            }
+        }
+        impl Drop for Release {
+            fn drop(&mut self) {
+                while !self.0.lock().is_empty() {
+                    self.one();
+                }
+                if let Some(abort) = self.1.as_ref().filter(|_| thread::panicking()) {
+                    let _ = std::fs::write(abort, b"1");
+                }
+            }
+        }
+        let release = Release(held.clone(), super::test::fusectl_abort_path(&m.mountpoint));
+
+        // Every request comes from `cpu`, so they all use its queue
+        let on_cpu = |path: std::path::PathBuf| {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                assert!(pin_to_cpu(cpu));
+                let _ = tx.send(std::fs::metadata(path).map(drop));
+            });
+            rx
+        };
+        let hold = |n: usize| {
+            let stat = on_cpu(m.mountpoint.clone());
+            assert!(
+                wait_until(|| held.lock().len() == n),
+                "held request {n} never arrived"
+            );
+            stat
+        };
+        let not_found =
+            |result: io::Result<()>| result.unwrap_err().kind() == io::ErrorKind::NotFound;
+
+        // Eleven held stats, one at a time so that each finds the entries added for it: the
+        // third and the seventh leave fewer than two of the queue free, each adding four
+        let mut stats: Vec<_> = (1..=11).map(&hold).collect();
+        let grown = logged(log::Level::Debug, &format!("ring 0 grew qid {cpu} to "));
+        assert_eq!(grown.len(), 2, "{grown:?}");
+        // A twelfth request is still served, on the last entry the cap allows
+        let missing = on_cpu(m.path("missing"));
+        assert!(not_found(
+            missing.recv_timeout(Duration::from_secs(5)).unwrap()
+        ));
+
+        // With all twelve held the next request waits, until a reply fetches it
+        stats.push(hold(12));
+        let missing = on_cpu(m.path("missing"));
+        let early = missing.recv_timeout(Duration::from_millis(300));
+        release.one();
+        assert!(early.is_err(), "served past the cap: {early:?}");
+        assert!(not_found(
+            missing.recv_timeout(Duration::from_secs(5)).unwrap()
+        ));
+        let capped = logged(
+            log::Level::Warn,
+            &format!("qid {cpu} of ring 0 reached io_uring_queue_max_depth"),
+        );
+        assert_eq!(capped.len(), 1, "{capped:?}");
+
+        drop(release);
+        for stat in stats {
+            stat.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        }
+        assert!(logged(log::Level::Warn, "ring 0 stops adding entries to qid").is_empty());
+        umount_and_join_within(bg, Duration::from_secs(5)).unwrap();
+        m.finish();
     }
 
     /// With depth 1 and a request held on every queue nothing of the ring's is in the kernel

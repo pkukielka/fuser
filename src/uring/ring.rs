@@ -119,6 +119,12 @@ impl RingIo {
         self.io.submit()
     }
 
+    /// SQEs that can be pushed without a submit.
+    fn sq_room(&mut self) -> usize {
+        let sq = self.io.submission();
+        sq.capacity() - sq.len()
+    }
+
     /// Submits the queue and waits for one CQE; `timed` bounds the wait to 10 ms.
     fn submit_and_wait(&mut self, timed: bool) -> io::Result<usize> {
         if timed {
@@ -133,7 +139,7 @@ impl RingIo {
     /// Pushes one SQE, making room with a `submit` when the queue is full. `Err` means the
     /// SQE was not pushed.
     fn push_or_submit(&mut self, sqe: &squeue::Entry128) -> io::Result<()> {
-        // SAFETY: every buffer an SQE names lives in `Ring::mem`, which stays mapped while a
+        // SAFETY: every buffer an SQE names lives in a `Chunk::mem`, which stays mapped while a
         // command is pending (`Drop for Ring`), or in a `RingEntry::iov` that lives as long.
         if unsafe { self.io.submission().push(sqe) }.is_ok() {
             return Ok(());
@@ -158,17 +164,160 @@ pub(crate) struct Ring {
     ring_thread: OnceLock<ThreadId>,
     wake: EventFd,
     live: Mutex<Live>,
-    entries: Box<[RingEntry]>,
-    /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop`.
-    mem: ManuallyDrop<RingMemory>,
+    entries: Entries,
+    /// Whether a queue may register more than `depth` entries (`max_depth > depth`).
+    growable: bool,
+    /// Touched by the ring thread alone.
+    growth: Mutex<Growth>,
     #[cfg(test)]
     hooks: test::RingHooks,
+}
+
+/// The entries of a ring in chunks of at most `depth` entries of one queue, so entry `idx` is
+/// `chunks[idx / depth][idx % depth]`. The first chunks are the queues' initial entries in
+/// `qids` order; growth appends more. Only the ring thread publishes a chunk and none is
+/// removed before the ring drops, so an entry named by a fetch stays valid for any thread.
+struct Entries {
+    depth: u32,
+    chunks: Box<[OnceLock<Chunk>]>,
+}
+
+struct Chunk {
+    /// Dropped only when `live.in_kernel` is zero; otherwise leaked, see `Drop for Ring`.
+    mem: ManuallyDrop<RingMemory>,
+    entries: Box<[RingEntry]>,
+}
+
+impl Entries {
+    fn get(&self, idx: u32) -> Option<&RingEntry> {
+        let chunk = self.chunks.get((idx / self.depth) as usize)?.get()?;
+        chunk.entries.get((idx % self.depth) as usize)
+    }
+
+    /// Chunks published so far; they are published in order.
+    fn published(&self) -> impl Iterator<Item = &Chunk> {
+        self.chunks.iter().map_while(OnceLock::get)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RingEntry> {
+        self.published().flat_map(|c| c.entries.iter())
+    }
+
+    fn len(&self) -> usize {
+        self.published().map(|c| c.entries.len()).sum()
+    }
+}
+
+impl std::ops::Index<usize> for Entries {
+    type Output = RingEntry;
+
+    fn index(&self, idx: usize) -> &RingEntry {
+        u32::try_from(idx)
+            .ok()
+            .and_then(|idx| self.get(idx))
+            .unwrap_or_else(|| panic!("io_uring: no entry {idx}"))
+    }
+}
+
+impl<'a> IntoIterator for &'a Entries {
+    type Item = &'a RingEntry;
+    type IntoIter = Box<dyn Iterator<Item = &'a RingEntry> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl Chunk {
+    /// Maps `n` entries of queue `qid` (position `qpos` in the ring), numbered from `first`.
+    fn new(qid: u16, qpos: u16, first: u32, n: u32, payload_cap: usize) -> io::Result<Self> {
+        #[cfg(test)]
+        test::before_chunk_map()?;
+        let mem = RingMemory::new(n as usize, payload_cap)?;
+        #[cfg(test)]
+        test::chunk_mapped(mem.entry(0));
+        let entries = (0..n)
+            .map(|off| {
+                let base = mem.entry(off as usize);
+                let iov = [
+                    libc::iovec {
+                        iov_base: base.as_ptr().cast(),
+                        iov_len: HEADER_SZ,
+                    },
+                    libc::iovec {
+                        // SAFETY: gap < stride, inside the entry's stride.
+                        iov_base: unsafe { base.add(mem.gap()) }.as_ptr().cast(),
+                        iov_len: mem.payload_cap(),
+                    },
+                ];
+                RingEntry {
+                    idx: first + off,
+                    qid,
+                    qpos,
+                    base: EntryPtr(base),
+                    gap: mem.gap(),
+                    payload_cap: mem.payload_cap(),
+                    iov: EntryIov(iov),
+                    state: Mutex::new(EntryState::Dead),
+                }
+            })
+            .collect();
+        Ok(Self {
+            mem: ManuallyDrop::new(mem),
+            entries,
+        })
+    }
+}
+
+/// Growing the queues of a ring: when the fetches of a CQE batch leave fewer than `margin`
+/// (half the depth, rounded down) of a queue's entries free (see `Live::queue_free`), counting
+/// every fetched request as held, the ring thread registers a chunk of up to `depth` more, up
+/// to `max_depth`, before it handles any of them. Any failure to add entries, other than a
+/// submit that may succeed next time, stops that queue's growth with one warning; the queue
+/// keeps the entries it has.
+///
+/// A new entry only takes requests that arrive after its REGISTER, never ones the kernel
+/// already queued, so growth runs ahead of need. A request that still overflows waits in the
+/// kernel until the next COMMIT_AND_FETCH on its queue fetches it: the reply to any request
+/// of that queue, including one that arrives later on an added entry.
+struct Growth {
+    max_depth: u32,
+    margin: u32,
+    /// Per queue position.
+    queues: Vec<QueueGrowth>,
+    /// Next free slot of `Entries::chunks`.
+    next_chunk: usize,
+}
+
+#[derive(Clone, Default)]
+struct QueueGrowth {
+    /// Entries of the queue, added ones included; only read while the queue may grow.
+    registered: u32,
+    /// The cap was reached and logged.
+    capped: bool,
+    /// Adding entries failed; the queue stays at its size.
+    stopped: bool,
+}
+
+impl Growth {
+    /// Stops growing queue position `q` (`qid`) of ring `index`, warning the first time.
+    fn stop(&mut self, index: usize, qid: u16, q: usize, why: fmt::Arguments<'_>) {
+        if !std::mem::replace(&mut self.queues[q].stopped, true) {
+            warn!("io_uring: ring {index} stops adding entries to qid {qid}: {why}");
+        }
+    }
 }
 
 /// Exit decision, in-kernel accounting and the commit queue, under one lock.
 struct Live {
     /// Entries whose command is pending in the kernel or queued in `pending` to become so.
     in_kernel: usize,
+    /// `in_kernel` per queue position, for growth only: the queue's entries the filesystem
+    /// does not hold, that is its registered entries less those held unanswered (counted in
+    /// `outstanding`) and those retired. A `Pending` entry counts as free: it returns to the
+    /// kernel at the next `flush_pending`, before the ring waits, and its COMMIT_AND_FETCH also
+    /// takes any request the kernel queued meanwhile.
+    queue_free: Vec<u32>,
     /// Entries fetched and not yet handed back: `Dispatching`, `Deferred`, `Dispatched` or
     /// `Committing`. Their kernel requests would hang if the ring left while they are held.
     outstanding: usize,
@@ -208,18 +357,34 @@ impl Live {
         }
         *state = EntryState::Dead;
     }
+
+    /// `e`'s command is pending in the kernel, or queued to become so.
+    fn enter(&mut self, e: &RingEntry) {
+        self.in_kernel += 1;
+        if let Some(q) = self.queue_free.get_mut(usize::from(e.qpos)) {
+            *q += 1;
+        }
+    }
+
+    /// `e` left the kernel: fetched, or retired.
+    fn leave(&mut self, e: &RingEntry) {
+        dec(&mut self.in_kernel, e, "in-kernel");
+        if let Some(q) = self.queue_free.get_mut(usize::from(e.qpos)) {
+            *q = q.saturating_sub(1);
+        }
+    }
 }
 
 /// `libc::iovec` holds `*mut c_void`, so this newtype carries the `Send + Sync` impls.
-/// Invariant: both iovecs point into `Ring::mem`, which outlives every SQE that names them.
+/// Invariant: both iovecs point into a `Chunk::mem`, which outlives every SQE that names them.
 struct EntryIov([libc::iovec; 2]);
 // SAFETY: see the invariant above; the pointers are never dereferenced through this type.
 unsafe impl Send for EntryIov {}
 unsafe impl Sync for EntryIov {}
 
-/// Start of an entry's stride in `Ring::mem`.
+/// Start of an entry's stride in its `Chunk::mem`.
 struct EntryPtr(NonNull<u8>);
-// SAFETY: the pointee is plain memory in `Ring::mem`, accessed only under the entry state
+// SAFETY: the pointee is plain memory in a `Chunk::mem`, accessed only under the entry state
 // machine, which serializes writers.
 unsafe impl Send for EntryPtr {}
 unsafe impl Sync for EntryPtr {}
@@ -227,6 +392,8 @@ unsafe impl Sync for EntryPtr {}
 pub(crate) struct RingEntry {
     idx: u32,
     qid: u16,
+    /// Position of `qid` among the ring's queues.
+    qpos: u16,
     base: EntryPtr,
     gap: usize,
     payload_cap: usize,
@@ -626,7 +793,8 @@ fn cmd_bytes(qid: u16, commit_id: u64) -> [u8; 80] {
     cmd
 }
 
-/// `(qid, entry index)` to `user_data`; the index is the position in `Ring::entries`.
+/// `(qid, entry index)` to `user_data`; the index names the entry in `Ring::entries`, chunk slot
+/// times depth plus the offset in the chunk, so a partial last chunk leaves gaps.
 fn user_data(qid: u16, idx: u32) -> u64 {
     (u64::from(qid) << 32) | u64::from(idx)
 }
@@ -654,51 +822,49 @@ fn is_ring_failure(err: &io::Error) -> bool {
 }
 
 impl Ring {
-    /// Reserves the buffers and the wake eventfd for `depth` entries on each of `qids`.
+    /// Reserves the buffers and the wake eventfd for `depth` entries on each of `qids`, and
+    /// room to grow each queue to `max_depth` entries.
     pub(crate) fn new(
         index: usize,
         mounted: bool,
         device: Arc<DevFuse>,
         qids: &[u16],
         depth: u32,
+        max_depth: u32,
         payload_cap: usize,
     ) -> io::Result<Arc<Ring>> {
-        let n = qids
+        let invalid = || io::Error::other("io_uring: invalid entry count");
+        let max_depth = max_depth.max(depth);
+        let chunks_per_queue =
+            max_depth.checked_div(depth).ok_or_else(invalid)? + u32::from(max_depth % depth != 0);
+        let n_chunks = qids
             .len()
+            .checked_mul(chunks_per_queue as usize)
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        // Every entry index, up to the last of the last chunk, must fit `user_data`'s 32 bits
+        n_chunks
             .checked_mul(depth as usize)
-            .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
-            .ok_or_else(|| io::Error::other("io_uring: invalid entry count"))?;
-        let mem = RingMemory::new(n, payload_cap)?;
+            .filter(|n| u32::try_from(*n).is_ok())
+            .ok_or_else(invalid)?;
+        let qpos_max = u16::try_from(qids.len() - 1).map_err(|_| invalid())?;
         let wake = EventFd::from_value_and_flags(0, EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|err| io::Error::other(format!("creating the wake eventfd failed ({err})")))?;
-        let entries = qids
-            .iter()
-            .flat_map(|&qid| std::iter::repeat_n(qid, depth as usize))
-            .enumerate()
-            .map(|(idx, qid)| {
-                let base = mem.entry(idx);
-                let iov = [
-                    libc::iovec {
-                        iov_base: base.as_ptr().cast(),
-                        iov_len: HEADER_SZ,
-                    },
-                    libc::iovec {
-                        // SAFETY: gap < stride, inside the entry's stride.
-                        iov_base: unsafe { base.add(mem.gap()) }.as_ptr().cast(),
-                        iov_len: mem.payload_cap(),
-                    },
-                ];
-                RingEntry {
-                    idx: idx as u32,
-                    qid,
-                    base: EntryPtr(base),
-                    gap: mem.gap(),
-                    payload_cap: mem.payload_cap(),
-                    iov: EntryIov(iov),
-                    state: Mutex::new(EntryState::Dead),
+        let mut chunks: Box<[OnceLock<Chunk>]> = (0..n_chunks).map(|_| OnceLock::new()).collect();
+        for (qpos, &qid) in (0..=qpos_max).zip(qids) {
+            match Chunk::new(qid, qpos, u32::from(qpos) * depth, depth, payload_cap) {
+                Ok(chunk) => {
+                    let _ = chunks[usize::from(qpos)].set(chunk);
                 }
-            })
-            .collect();
+                Err(err) => {
+                    for chunk in chunks.iter_mut().filter_map(OnceLock::get_mut) {
+                        // SAFETY: nothing was registered, and the chunk is dropped right after.
+                        unsafe { ManuallyDrop::drop(&mut chunk.mem) };
+                    }
+                    return Err(err);
+                }
+            }
+        }
         Ok(Arc::new(Ring {
             index,
             mounted,
@@ -707,6 +873,7 @@ impl Ring {
             wake,
             live: Mutex::new(Live {
                 in_kernel: 0,
+                queue_free: vec![0; qids.len()],
                 outstanding: 0,
                 pending: Vec::new(),
                 conn_dead: false,
@@ -715,8 +882,22 @@ impl Ring {
                 abandon: false,
                 exited: false,
             }),
-            entries,
-            mem: ManuallyDrop::new(mem),
+            entries: Entries { depth, chunks },
+            // With a margin of half the depth, rounded down, a depth of 1 never grows: its
+            // only entry leaves no room to grow ahead of anything
+            growable: max_depth > depth && depth >= 2,
+            growth: Mutex::new(Growth {
+                max_depth,
+                margin: depth / 2,
+                queues: vec![
+                    QueueGrowth {
+                        registered: depth,
+                        ..QueueGrowth::default()
+                    };
+                    qids.len()
+                ],
+                next_chunk: qids.len(),
+            }),
             #[cfg(test)]
             hooks: test::RingHooks::default(),
         }))
@@ -732,7 +913,7 @@ impl Ring {
 
     /// Address space reserved for the entry buffers.
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.mem.len()
+        self.entries.published().map(|c| c.mem.len()).sum()
     }
 
     /// Tells the ring thread to leave once nothing is pending in the kernel, even while
@@ -859,7 +1040,10 @@ impl Ring {
 
     /// Pushes one REGISTER per entry plus the eventfd poll and submits once.
     fn register_all(&self, io: &mut RingIo) -> io::Result<()> {
-        self.live.lock().in_kernel = self.entries.len();
+        {
+            let mut live = self.live.lock();
+            self.entries.iter().for_each(|e| live.enter(e));
+        }
         for e in &self.entries {
             *e.state.lock() = EntryState::InKernel { last: 0 };
             io.push_or_submit(&self.register_sqe(e))?;
@@ -946,15 +1130,153 @@ impl Ring {
         io.push_or_submit(&sqe)
     }
 
+    /// `resubmit`, retiring the entry if that fails; an added entry's failed REGISTER does
+    /// not fail the ring. `Err` only for a ring-level failure.
+    fn retry(&self, io: &mut RingIo, e: &RingEntry, last: u64) -> io::Result<()> {
+        if let Err(err) = self.resubmit(io, e, last) {
+            if is_ring_failure(&err) {
+                return Err(err);
+            }
+            let added = last == 0 && self.is_grown(e);
+            self.retire(e, (!added).then_some(err));
+        }
+        Ok(())
+    }
+
     /// The entry leaves the kernel for good.
     fn retire(&self, e: &RingEntry, err: Option<io::Error>) {
         let mut state = e.state.lock();
         let mut live = self.live.lock();
         live.kill(e, &mut state);
-        dec(&mut live.in_kernel, e, "in-kernel");
+        live.leave(e);
         if let Some(err) = err {
             live.fatal.get_or_insert(err);
         }
+    }
+
+    /// Whether `e` was added by growth rather than registered at start: the initial chunk
+    /// of a queue is the one at its position.
+    fn is_grown(&self, e: &RingEntry) -> bool {
+        e.idx / self.entries.depth != u32::from(e.qpos)
+    }
+
+    /// Registers a chunk of up to `depth` entries for the queue at position `q` when the
+    /// `fetches` that just arrived on it, counted free until handled, leave fewer than the
+    /// margin of its entries free (`Live::queue_free`), and submits it at once. A submit that
+    /// fails without failing the ring skips this attempt; any other failure stops the queue's
+    /// growth. `Err` only for a ring-level failure.
+    fn grow_ahead(&self, io: &mut RingIo, q: usize, fetches: u32) -> io::Result<()> {
+        if !self.growable {
+            return Ok(());
+        }
+        let depth = self.entries.depth;
+        let Some(initial) = self.entries.get(q as u32 * depth) else {
+            return Ok(());
+        };
+        let (qid, payload_cap) = (initial.qid, initial.payload_cap);
+        let mut growth = self.growth.lock();
+        {
+            let live = self.live.lock();
+            let left = live.queue_free[q].saturating_sub(fetches);
+            if left >= growth.margin
+                || growth.queues[q].stopped
+                || live.shutdown
+                || live.conn_dead
+                || live.fatal.is_some()
+            {
+                return Ok(());
+            }
+        }
+        let max_depth = growth.max_depth;
+        let gq = &mut growth.queues[q];
+        let registered = gq.registered;
+        if registered >= max_depth {
+            if !std::mem::replace(&mut gq.capped, true) {
+                warn!(
+                    "io_uring: qid {qid} of ring {} reached io_uring_queue_max_depth \
+                     ({registered} entries) and will not grow further",
+                    self.index
+                );
+            }
+            return Ok(());
+        }
+        let n = depth.min(max_depth - registered);
+        // Room for every REGISTER before anything is set up. The SQ holds at least the
+        // depth times the queues, and a successful submit empties it (`setup_submit_all`).
+        if io.sq_room() < n as usize {
+            match io.submit() {
+                Ok(_) => {}
+                Err(err) if is_ring_failure(&err) => return Err(err),
+                Err(err) => {
+                    debug!(
+                        "io_uring: ring {} skipped growing qid {qid} ({err})",
+                        self.index
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let slot = growth.next_chunk;
+        let Some(cell) = self.entries.chunks.get(slot) else {
+            growth.stop(
+                self.index,
+                qid,
+                q,
+                format_args!("no room for another chunk"),
+            );
+            return Ok(());
+        };
+        // `Ring::new` checked that every index of every slot fits a u32
+        let first = slot as u32 * depth;
+        let chunk = match Chunk::new(qid, q as u16, first, n, payload_cap) {
+            // The slot is unused, so this publishes `chunk`
+            Ok(chunk) => cell.get_or_init(|| chunk),
+            Err(err) => {
+                let why = format_args!("mapping {n} more entries failed ({err})");
+                growth.stop(self.index, qid, q, why);
+                return Ok(());
+            }
+        };
+        growth.next_chunk += 1;
+        growth.queues[q].registered += n;
+        drop(growth);
+        for added in chunk.entries.iter() {
+            *added.state.lock() = EntryState::InKernel { last: 0 };
+        }
+        {
+            let mut live = self.live.lock();
+            chunk.entries.iter().for_each(|added| live.enter(added));
+        }
+        for (i, added) in chunk.entries.iter().enumerate() {
+            if let Err(err) = io.push_or_submit(&self.register_sqe(added)) {
+                // Not expected with the room made above. After a ring failure none of the
+                // chunk's REGISTERs reaches the kernel; otherwise those pushed still do.
+                let ring_failed = is_ring_failure(&err);
+                let lost = if ring_failed {
+                    &chunk.entries[..]
+                } else {
+                    &chunk.entries[i..]
+                };
+                lost.iter().for_each(|e| self.retire(e, None));
+                return if ring_failed { Err(err) } else { Ok(()) };
+            }
+        }
+        match io.submit() {
+            Ok(_) => {}
+            Err(err) if is_ring_failure(&err) => {
+                // Their REGISTERs never reach the kernel
+                chunk.entries.iter().for_each(|e| self.retire(e, None));
+                return Err(err);
+            }
+            // Still queued; the wait at the top of `serve` submits them
+            Err(err) => debug!("io_uring: ring {} growth submit failed ({err})", self.index),
+        }
+        debug!(
+            "io_uring: ring {} grew qid {qid} to {} entries",
+            self.index,
+            registered + n
+        );
+        Ok(())
     }
 
     /// The buffers are written; queues the entry for the ring thread.
@@ -974,7 +1296,7 @@ impl Ring {
             }
             dec(&mut live.outstanding, e, "outstanding");
             *state = EntryState::Pending { commit_id };
-            live.in_kernel += 1;
+            live.enter(e);
             live.pending.push(e.idx);
         }
         if self.ring_thread.get() != Some(&thread::current().id()) {
@@ -983,6 +1305,61 @@ impl Ring {
                 error!("io_uring: eventfd write failed: {err}");
             }
         }
+    }
+
+    /// The entries named by the CQEs of a batch, with their results, the wake poll's left out.
+    fn batch_entries<'a>(
+        &'a self,
+        cqes: &'a [(u64, i32, u32)],
+    ) -> impl Iterator<Item = (&'a RingEntry, i32)> + 'a {
+        cqes.iter()
+            .filter(|c| c.0 != WAKE)
+            .filter_map(|&(ud, res, _)| {
+                let (qid, idx) = decode(ud);
+                self.entries
+                    .get(idx)
+                    .filter(|e| e.qid == qid)
+                    .map(|e| (e, res))
+            })
+    }
+
+    /// Before any fetch of a CQE batch is handled, which may take long, grows each queue the
+    /// batch fetched on, so the entries are registered by the time the next requests come.
+    /// `fetches` is scratch space, one per queue position. On a ring failure nothing could
+    /// answer the batch's requests: every entry it names is retired, since none has a command
+    /// in the kernel any more, so `in_kernel` can reach 0 and the buffers be freed.
+    fn grow_for_batch(
+        &self,
+        io: &mut RingIo,
+        cqes: &[(u64, i32, u32)],
+        fetches: &mut [u32],
+    ) -> io::Result<()> {
+        fetches.fill(0);
+        for (e, res) in self.batch_entries(cqes) {
+            if res == -libc::ENOTCONN || res == -libc::ECONNABORTED {
+                return Ok(()); // The connection is ending
+            }
+            // The same fetches the dispatch below handles
+            let fetched = res == 0 && matches!(*e.state.lock(), EntryState::InKernel { .. });
+            if let (true, Some(n)) = (fetched, fetches.get_mut(usize::from(e.qpos))) {
+                *n += 1;
+            }
+        }
+        for (q, &n) in fetches.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            if let Err(err) = self.grow_ahead(io, q, n) {
+                for (e, _) in self.batch_entries(cqes) {
+                    let in_kernel = matches!(*e.state.lock(), EntryState::InKernel { .. });
+                    if in_kernel {
+                        self.retire(e, None);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Returns `Ok` on a clean drain with `live.exited` set, `Err` when the ring is unusable.
@@ -994,6 +1371,8 @@ impl Ring {
     /// behind them.
     fn serve(self: &Arc<Self>, io: &mut RingIo, handler: &mut dyn FetchHandler) -> io::Result<()> {
         let (mut wake_retried, mut wake_dead) = (false, false);
+        // Scratch space for `grow_for_batch`, one per queue position
+        let mut fetches = vec![0u32; self.growth.lock().queues.len()];
         loop {
             self.flush_pending(io)?;
             {
@@ -1029,6 +1408,9 @@ impl Ring {
                 .completion()
                 .map(|c| (c.user_data(), c.result(), c.flags()))
                 .collect();
+            if self.growable {
+                self.grow_for_batch(io, &cqes, &mut fetches)?;
+            }
             for (ud, res, flags) in cqes {
                 if ud == WAKE {
                     let failed = if res < 0 {
@@ -1073,7 +1455,7 @@ impl Ring {
                     continue;
                 }
                 let (qid, idx) = decode(ud);
-                let Some(e) = self.entries.get(idx as usize).filter(|e| e.qid == qid) else {
+                let Some(e) = self.entries.get(idx).filter(|e| e.qid == qid) else {
                     error!("io_uring: CQE for unknown entry qid={qid} idx={idx}");
                     #[cfg(test)]
                     self.hooks
@@ -1089,15 +1471,12 @@ impl Ring {
                     continue;
                 };
                 match res {
-                    0 => self.handle_fetch(e, handler),
+                    0 => {
+                        self.handle_fetch(e, handler);
+                    }
                     r if r == -libc::EAGAIN || r == -libc::EINTR => {
                         thread::yield_now();
-                        if let Err(err) = self.resubmit(io, e, last) {
-                            if is_ring_failure(&err) {
-                                return Err(err);
-                            }
-                            self.retire(e, Some(err));
-                        }
+                        self.retry(io, e, last)?;
                     }
                     r if r == -libc::ENOTCONN || r == -libc::ECONNABORTED => {
                         self.live.lock().conn_dead = true;
@@ -1117,6 +1496,21 @@ impl Ring {
         } else {
             io::Error::from_raw_os_error(-res)
         };
+        if last == 0 && self.is_grown(e) {
+            // The entries registered at start keep the queue served. A REGISTER cancelled, or
+            // refused as the session ends, says nothing about growing.
+            let ending = {
+                let live = self.live.lock();
+                live.shutdown || live.conn_dead
+            };
+            if res != -libc::ECANCELED && !ending {
+                let why = format_args!("the kernel refused an added entry ({err})");
+                let q = usize::from(e.qpos);
+                self.growth.lock().stop(self.index, e.qid, q, why);
+            }
+            self.retire(e, None);
+            return;
+        }
         match -res {
             libc::ENOENT => error!(
                 "io_uring: commit for unknown commit_id {last} on qid {}; that queue has \
@@ -1179,7 +1573,7 @@ impl Ring {
                 commit_id,
             };
             let mut live = self.live.lock();
-            dec(&mut live.in_kernel, e, "in-kernel");
+            live.leave(e);
             live.outstanding += 1;
         }
         {
@@ -1245,13 +1639,15 @@ impl Drop for Ring {
     fn drop(&mut self) {
         let in_kernel = self.live.get_mut().in_kernel;
         if in_kernel == 0 {
-            // SAFETY: dropped exactly once, here, and never used afterwards.
-            unsafe { ManuallyDrop::drop(&mut self.mem) };
+            for chunk in self.entries.chunks.iter_mut().filter_map(OnceLock::get_mut) {
+                // SAFETY: dropped exactly once, here, and never used afterwards.
+                unsafe { ManuallyDrop::drop(&mut chunk.mem) };
+            }
         } else {
             error!(
                 "io_uring: leaking {} bytes of ring buffers because {in_kernel} commands are \
                  still pending in the kernel",
-                self.mem.len()
+                self.reserved_bytes()
             );
         }
     }
@@ -1321,6 +1717,34 @@ pub(crate) mod test {
         pub(super) direct_fills: AtomicUsize,
     }
 
+    thread_local! {
+        /// Outcomes of this thread's next chunk mappings: `Some(kind)` fails one with `kind`
+        static CHUNK_MAPS: std::cell::RefCell<std::collections::VecDeque<Option<io::ErrorKind>>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        /// Bases of the chunks this thread mapped since `mapped_chunks` last took them
+        static MAPPED: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn before_chunk_map() -> io::Result<()> {
+        match CHUNK_MAPS.with_borrow_mut(|maps| maps.pop_front().flatten()) {
+            Some(kind) => Err(io::Error::new(kind, "injected")),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn chunk_mapped(base: NonNull<u8>) {
+        MAPPED.with_borrow_mut(|mapped| mapped.push(base.as_ptr() as usize));
+    }
+
+    fn mapped_chunks() -> Vec<usize> {
+        MAPPED.with_borrow_mut(std::mem::take)
+    }
+
+    fn inject_chunk_maps(outcomes: &[Option<io::ErrorKind>]) {
+        CHUNK_MAPS.with_borrow_mut(|maps| maps.extend(outcomes));
+    }
+
     impl RingHooks {
         pub(super) fn flushed(&self, idx: u32) {
             if let Some(tx) = &*self.flushed.lock() {
@@ -1369,14 +1793,14 @@ pub(crate) mod test {
     /// A ring of `n` entries on a non-FUSE device, one queue per entry
     fn fake_ring(n: u16, mounted: bool) -> Arc<Ring> {
         let qids: Vec<u16> = (0..n).collect();
-        Ring::new(7, mounted, not_fuse(), &qids, 1, 8192).unwrap()
+        Ring::new(7, mounted, not_fuse(), &qids, 1, 1, 8192).unwrap()
     }
 
     /// For tests that assert the mapping is gone after drop: a 1 GiB stride keeps the small
     /// mappings of other tests away from `base`. `None` when the host refuses the reservation
     fn big_ring(n: u16, mounted: bool) -> Option<Arc<Ring>> {
         let qids: Vec<u16> = (0..n).collect();
-        match Ring::new(7, mounted, not_fuse(), &qids, 1, 1 << 30) {
+        match Ring::new(7, mounted, not_fuse(), &qids, 1, 1, 1 << 30) {
             Ok(ring) => Some(ring),
             Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {
                 eprintln!("skipping: cannot reserve {n} GiB of address space: {e}");
@@ -1470,7 +1894,7 @@ pub(crate) mod test {
 
     fn set_in_kernel(ring: &Ring, idx: usize, last: u64) {
         *ring.entries[idx].state.lock() = EntryState::InKernel { last };
-        ring.live.lock().in_kernel += 1;
+        ring.live.lock().enter(&ring.entries[idx]);
     }
 
     fn fake_dispatched(ring: &Arc<Ring>, idx: usize, commit_id: u64) -> RingCommit {
@@ -1622,10 +2046,13 @@ pub(crate) mod test {
             e.iov.0[1].iov_base as usize,
             e.base.0.as_ptr() as usize + e.gap
         );
-        assert_eq!(e.iov.0[1].iov_len, ring.mem.payload_cap());
-        assert!(ring.mem.payload_cap() >= 8192);
+        assert_eq!(e.iov.0[1].iov_len, e.payload_cap);
+        assert!(e.payload_cap >= 8192);
         assert_eq!(e.gap, page_size::get());
-        assert_eq!(ring.reserved_bytes(), ring.mem.len());
+        assert_eq!(
+            ring.reserved_bytes(),
+            ring.entries.len() * (e.gap + e.payload_cap)
+        );
 
         let commit = sqe_bytes(ring.commit_sqe(e, 0xDEAD_BEEF_0000_0042));
         assert_eq!(commit[0], 46);
@@ -1649,10 +2076,10 @@ pub(crate) mod test {
 
     #[test]
     fn ring_new_rejects_empty_and_oversized_rings() {
-        assert!(Ring::new(0, true, not_fuse(), &[], 1, 8192).is_err());
-        assert!(Ring::new(0, true, not_fuse(), &[0, 1], 0, 8192).is_err());
+        assert!(Ring::new(0, true, not_fuse(), &[], 1, 1, 8192).is_err());
+        assert!(Ring::new(0, true, not_fuse(), &[0, 1], 0, 0, 8192).is_err());
         let all: Vec<u16> = (0..=u16::MAX).collect();
-        assert!(Ring::new(0, true, not_fuse(), &all, u32::MAX, 8192).is_err());
+        assert!(Ring::new(0, true, not_fuse(), &all, u32::MAX, u32::MAX, 8192).is_err());
     }
 
     #[test]
@@ -1726,7 +2153,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         started
@@ -1761,7 +2188,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         let started = start(&ring, io);
         drop(started.go);
         started.thread.join().unwrap().unwrap();
@@ -1783,7 +2210,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         io.hooks.fail_enable = Some(libc::EBADFD);
         let started = start(&ring, io);
         started.go.send(()).unwrap();
@@ -1807,7 +2234,7 @@ pub(crate) mod test {
     fn dropped_from_fd_session_abandons_the_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, false);
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         drop(started.handler_tx);
@@ -1822,7 +2249,7 @@ pub(crate) mod test {
     fn failed_start_abandons_a_registered_ring() {
         let Some(io) = try_ring_io(8, 16) else { return };
         let ring = fake_ring(2, true);
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         let started = start(&ring, io);
         started.registered();
         ring.abandon();
@@ -2717,7 +3144,7 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         ring.live.lock().in_kernel = 1;
         drop(ring);
         assert!(is_mapped(base), "leaked while pending");
@@ -2725,10 +3152,487 @@ pub(crate) mod test {
         let Some(ring) = big_ring(2, true) else {
             return;
         };
-        let base = ring.mem.entry(0).as_ptr() as usize;
+        let base = ring.entries[0].base.0.as_ptr() as usize;
         assert!(is_mapped(base));
         drop(ring);
         assert!(!is_mapped(base));
+    }
+
+    /// A ring on a non-FUSE device whose queues start at `depth` entries and may grow to `max`
+    fn growing_ring(qids: &[u16], depth: u32, max: u32, payload_cap: usize) -> Arc<Ring> {
+        Ring::new(7, true, not_fuse(), qids, depth, max, payload_cap).unwrap()
+    }
+
+    #[test]
+    fn queues_grow_ahead_of_need_up_to_the_cap() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+
+        // Without a larger max_depth nothing grows, nor with a depth of 1
+        for (depth, max) in [(1, 1), (1, 4)] {
+            let fixed = growing_ring(&[0], depth, max, 8192);
+            set_in_kernel(&fixed, 0, 0);
+            fixed.grow_ahead(&mut io, 0, 1).unwrap();
+            assert_eq!(fixed.entries.len(), 1);
+            fixed.live.lock().in_kernel = 0;
+        }
+
+        let ring = growing_ring(&[0, 1], 2, 5, 8192);
+        assert_eq!(ring.growth.lock().margin, 1);
+        assert_eq!(ring.entries.len(), 4);
+        for idx in 0..4 {
+            set_in_kernel(&ring, idx, 0);
+        }
+        let fetched = |idx: usize| ring.live.lock().leave(&ring.entries[idx]);
+        let queues = || {
+            let growth = ring.growth.lock();
+            growth
+                .queues
+                .iter()
+                .map(|q| (q.registered, q.capped))
+                .collect::<Vec<_>>()
+        };
+
+        // A fetch that leaves one of queue 0's two entries free is within the margin
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 4);
+        fetched(0);
+        // The next one would leave none: a chunk of `depth` entries joins queue 0
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 6);
+        for idx in [4, 5] {
+            let e = &ring.entries[idx];
+            assert_eq!((e.qid, e.qpos, e.idx), (0, 0, idx as u32));
+            assert!(ring.is_grown(e));
+            assert_eq!(last_command(e), Some(0), "REGISTER pending");
+        }
+        assert!((0..4).all(|idx| !ring.is_grown(&ring.entries[idx])));
+        assert_eq!(ring.live.lock().queue_free, [3, 2]);
+        assert_eq!(ring.live.lock().in_kernel, 5);
+
+        // The last chunk stops at the cap
+        fetched(1);
+        fetched(4);
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 7);
+        assert_eq!(ring.entries[6].qid, 0);
+        assert!(
+            ring.entries.get(7).is_none(),
+            "the partial chunk ends at the cap"
+        );
+        assert!(ring.entries.get(8).is_none(), "an unpublished chunk");
+        assert_eq!(queues(), [(5, false), (2, false)]);
+        fetched(5);
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 7);
+        assert_eq!(queues(), [(5, true), (2, false)]);
+
+        // Queue 1 grows on its own, but not once the session tears down
+        ring.live.lock().shutdown = true;
+        fetched(2);
+        ring.grow_ahead(&mut io, 1, 1).unwrap();
+        assert_eq!(ring.entries.len(), 7);
+        assert_eq!(queues(), [(5, true), (2, false)]);
+
+        // Every added entry's REGISTER was submitted (and refused by the fake device)
+        io.io.submit_and_wait(3).unwrap();
+        let mut registered: Vec<u64> = io.io.completion().map(|c| c.user_data()).collect();
+        registered.sort_unstable();
+        assert_eq!(registered, [4, 5, 6].map(|idx| user_data(0, idx)));
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// Two queues of depth 2 whose entry 0 resp. 2 was just fetched with entry 1 resp. 3
+    /// held, so each fetch is a growth trigger
+    fn starved_ring(max: u32) -> Arc<Ring> {
+        let ring = growing_ring(&[0, 1], 2, max, 8192);
+        set_in_kernel(&ring, 0, 0);
+        set_in_kernel(&ring, 2, 0);
+        ring
+    }
+
+    fn fill_sq(io: &mut RingIo) {
+        let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(WAKE - 1).into();
+        // SAFETY: a Nop names no buffers.
+        while unsafe { io.io.submission().push(&nop) }.is_ok() {}
+    }
+
+    #[test]
+    fn a_failure_to_grow_stops_only_its_queue_and_never_the_ring() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = starved_ring(8);
+        let stopped = || {
+            let growth = ring.growth.lock();
+            growth.queues.iter().map(|q| q.stopped).collect::<Vec<_>>()
+        };
+
+        // A mapping failure of any kind stops queue 0, for good
+        inject_chunk_maps(&[Some(io::ErrorKind::OutOfMemory)]);
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 4);
+        assert_eq!(stopped(), [true, false]);
+        // Queue 1 still grows
+        ring.grow_ahead(&mut io, 1, 1).unwrap();
+        assert_eq!(ring.entries.len(), 6);
+
+        // A full SQ that a submit cannot drain skips the attempt before anything is mapped or
+        // counted; the next one grows
+        ring.live.lock().queue_free[1] = 1;
+        let in_kernel = ring.live.lock().in_kernel;
+        fill_sq(&mut io);
+        io.hooks.fail_submit = Some(libc::EBUSY);
+        ring.grow_ahead(&mut io, 1, 1).unwrap();
+        assert_eq!(
+            (ring.entries.len(), ring.live.lock().in_kernel),
+            (6, in_kernel)
+        );
+        assert_eq!(stopped(), [true, false]);
+        ring.grow_ahead(&mut io, 1, 1).unwrap();
+        assert_eq!(ring.entries.len(), 8);
+        assert_eq!(stopped(), [true, false]);
+        assert!(ring.live.lock().fatal.is_none());
+        ring.live.lock().in_kernel = 0;
+    }
+
+    #[test]
+    fn ring_failures_while_growing_end_the_ring_with_nothing_left_counted() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = starved_ring(8);
+        let in_kernel = ring.live.lock().in_kernel;
+
+        // Making room fails: nothing is mapped or counted
+        fill_sq(&mut io);
+        io.hooks.fail_submit = Some(libc::EBADF);
+        let err = ring.grow_ahead(&mut io, 0, 1).unwrap_err();
+        assert_eq!(errno_of(&err), Some(libc::EBADF));
+        assert_eq!(
+            (ring.entries.len(), ring.live.lock().in_kernel),
+            (4, in_kernel)
+        );
+
+        // The submit after the push fails: the entries pushed are taken back out
+        io.io.submit().unwrap();
+        io.hooks.fail_submit = Some(libc::EBADF);
+        let err = ring.grow_ahead(&mut io, 0, 1).unwrap_err();
+        assert_eq!(errno_of(&err), Some(libc::EBADF));
+        assert_eq!(
+            (ring.entries.len(), ring.live.lock().in_kernel),
+            (6, in_kernel)
+        );
+        assert!((4..6).all(|idx| state_name(&ring.entries[idx]) == "Dead"));
+        ring.live.lock().in_kernel = 0;
+    }
+
+    #[test]
+    fn an_added_entry_that_cannot_be_registered_again_is_only_retired() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = growing_ring(&[0], 2, 4, 8192);
+        set_in_kernel(&ring, 0, 0);
+        set_in_kernel(&ring, 1, 0);
+        ring.live.lock().queue_free[0] = 1;
+        // Submit failures that do not fail the ring never stop growth. After the REGISTERs are
+        // pushed, they stay queued for the next submit
+        io.hooks.fail_submit = Some(libc::EAGAIN);
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 4);
+        assert_eq!(io.io.submission().len(), 2);
+        assert!(!ring.growth.lock().queues[0].stopped);
+        // After -EAGAIN the REGISTER of added entry 2 is pushed again, which fails
+        fill_sq(&mut io);
+        io.hooks.fail_submit = Some(libc::EBUSY);
+        ring.retry(&mut io, &ring.entries[2], 0).unwrap();
+        assert!(ring.live.lock().fatal.is_none());
+        assert_eq!(state_name(&ring.entries[2]), "Dead");
+        assert!(!ring.growth.lock().queues[0].stopped);
+        // The same failure for an entry registered at start ends the ring, as before
+        io.hooks.fail_submit = Some(libc::EBUSY);
+        ring.retry(&mut io, &ring.entries[1], 0).unwrap();
+        assert_eq!(
+            errno_of(ring.live.lock().fatal.as_ref().unwrap()),
+            Some(libc::EBUSY)
+        );
+        ring.live.lock().in_kernel = 0;
+    }
+
+    #[test]
+    fn a_refused_added_entry_stops_growth_unless_cancelled_or_the_session_ends() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        for (res, shutdown, stops) in [
+            (-libc::ENOMEM, false, true),
+            (-libc::ECANCELED, false, false),
+            (-libc::ENOMEM, true, false),
+        ] {
+            let ring = growing_ring(&[0], 2, 4, 8192);
+            set_in_kernel(&ring, 0, 0);
+            set_in_kernel(&ring, 1, 0);
+            ring.live.lock().queue_free[0] = 1;
+            ring.grow_ahead(&mut io, 0, 1).unwrap();
+            assert_eq!(ring.entries.len(), 4);
+            ring.live.lock().shutdown = shutdown;
+            ring.fail_entry(&ring.entries[2], res, 0);
+            assert_eq!(state_name(&ring.entries[2]), "Dead");
+            assert!(ring.live.lock().fatal.is_none());
+            assert_eq!(
+                ring.growth.lock().queues[0].stopped,
+                stops,
+                "{res} {shutdown}"
+            );
+            ring.live.lock().in_kernel = 0;
+        }
+    }
+
+    #[test]
+    fn a_handed_off_entry_counts_as_free_and_a_held_one_does_not() {
+        let Some(mut io) = try_ring_io(8, 64) else {
+            return;
+        };
+        io.enable().unwrap();
+        let ring = growing_ring(&[0], 2, 4, 8192);
+        set_in_kernel(&ring, 0, 0);
+        let commit = fake_dispatched(&ring, 1, 9);
+        commit
+            .commit(&[IoSlice::new(ok_header(9).as_bytes())])
+            .unwrap();
+        assert_eq!(state_name(&ring.entries[1]), "Pending");
+        assert_eq!(ring.live.lock().queue_free, [2]);
+        // The fetch on entry 0 leaves the Pending entry free: no growth
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 2);
+        ring.flush_pending(&mut io).unwrap();
+        assert_eq!(ring.live.lock().queue_free, [2]);
+        // With entry 1 held instead, the same fetch leaves nothing free: the queue grows
+        ring.retire(&ring.entries[1], None);
+        let _held = fake_dispatched(&ring, 1, 10);
+        ring.grow_ahead(&mut io, 0, 1).unwrap();
+        assert_eq!(ring.entries.len(), 4);
+        assert_eq!(ring.live.lock().queue_free, [3]);
+        ring.live.lock().in_kernel = 0;
+    }
+
+    /// A single-queue ring of depth `depth` (growing to `2 * depth`) whose first `fetches`
+    /// entries have their fetch CQEs waiting, as one batch
+    fn one_batch(depth: u32, fetches: u32) -> Option<(RingIo, Arc<Ring>)> {
+        let mut io = try_ring_io(16, 64)?;
+        io.enable().unwrap();
+        if !nop_results_supported(&mut io) {
+            return None;
+        }
+        let ring = growing_ring(&[0], depth, 2 * depth, 8192);
+        for idx in 0..depth as usize {
+            set_in_kernel(&ring, idx, 0);
+        }
+        for idx in 0..fetches as usize {
+            fake_fetch(
+                &ring.entries[idx],
+                100 + idx as u64,
+                fuse_opcode::FUSE_GETATTR,
+                &[0; 16],
+                &[],
+            );
+        }
+        io.push_or_submit(&ring.wake_sqe()).unwrap();
+        for idx in 0..fetches {
+            io.push_or_submit(&nop_with_result(user_data(0, idx), 0))
+                .unwrap();
+        }
+        ring.ring_thread.set(thread::current().id()).ok();
+        Some((io, ring))
+    }
+
+    /// Serves `one_batch` with `handler`; the fake device then ends the ring
+    fn serve_one_batch(
+        depth: u32,
+        fetches: u32,
+        handler: &mut dyn FetchHandler,
+    ) -> Option<Arc<Ring>> {
+        let (mut io, ring) = one_batch(depth, fetches)?;
+        ring.serve(&mut io, handler).unwrap();
+        assert!(ring.live.lock().exited);
+        Some(ring)
+    }
+
+    #[test]
+    fn a_ring_failure_while_growing_retires_every_entry_of_the_batch() {
+        // Three of four entries fetch, so the queue grows, and the submit of the added
+        // entries' REGISTERs fails the ring before any fetch is handled
+        let Some((mut io, ring)) = one_batch(4, 3) else {
+            return;
+        };
+        io.hooks.fail_submit = Some(libc::EBADF);
+        let mut handler = |_: RingCommit, _: &[u8]| panic!("no fetch is handled");
+        let err = ring.serve(&mut io, &mut handler).unwrap_err();
+        assert_eq!(errno_of(&err), Some(libc::EBADF));
+        assert_eq!(ring.entries.len(), 8);
+        let states: Vec<_> = ring.entries.iter().map(state_name).collect();
+        assert_eq!(states[..4], ["Dead", "Dead", "Dead", "InKernel"]);
+        assert!(states[4..].iter().all(|s| *s == "Dead"));
+        assert_eq!(ring.live.lock().in_kernel, 1, "only the unfetched entry");
+        ring.live.lock().in_kernel = 0;
+    }
+
+    #[test]
+    fn a_batch_grows_its_queue_by_its_size_even_if_answered_at_once() {
+        // Of a queue of depth 4, a batch of two fetches leaves two entries free, the margin;
+        // one of three leaves one, so the queue grows although each request is answered in
+        // its callback. Their COMMIT_AND_FETCHes fail on the fake device; the unfetched
+        // entries are retired after the last answer so the ring can exit.
+        for (fetches, grown) in [(2, 4), (3, 8)] {
+            let mut answered = 0;
+            let mut handler = |commit: RingCommit, _: &[u8]| {
+                let ring = Arc::clone(&commit.ring);
+                commit.commit_errno(Errno::ENOENT);
+                answered += 1;
+                if answered == fetches {
+                    for idx in fetches as usize..4 {
+                        ring.retire(&ring.entries[idx], None);
+                    }
+                }
+            };
+            let Some(ring) = serve_one_batch(4, fetches, &mut handler) else {
+                return;
+            };
+            assert_eq!(answered, fetches);
+            assert_eq!(ring.entries.len(), grown, "a batch of {fetches}");
+        }
+    }
+
+    #[test]
+    fn a_held_batch_grows_its_queue_before_any_fetch_is_handled() {
+        // Every fetch is held, and the session tears down, so the ring leaves once the added
+        // entries' REGISTERs are refused by the fake device; that refusal does not stop growth
+        let mut seen = Vec::new();
+        let mut held = Vec::new();
+        let mut handler = |commit: RingCommit, _: &[u8]| {
+            commit.reply_created();
+            seen.push(commit.ring.entries.len());
+            commit.ring.live.lock().shutdown = true;
+            held.push(commit);
+        };
+        let Some(ring) = serve_one_batch(4, 4, &mut handler) else {
+            return;
+        };
+        assert_eq!(seen, [8; 4], "grown before the first fetch was dispatched");
+        assert!(ring.live.lock().fatal.is_none());
+        assert!(!ring.growth.lock().queues[0].stopped);
+    }
+
+    #[test]
+    fn a_failed_setup_unmaps_the_chunks_already_mapped() {
+        let _serial = UNMAP_CHECK.lock();
+        // Two 1 GiB chunks map, the third fails
+        mapped_chunks();
+        inject_chunk_maps(&[None, None, Some(io::ErrorKind::OutOfMemory)]);
+        let qids = [0, 1, 2];
+        let err = Ring::new(7, true, not_fuse(), &qids, 1, 1, 1 << 30)
+            .err()
+            .unwrap();
+        let bases = mapped_chunks();
+        if err.to_string() != "injected" {
+            eprintln!("skipping: cannot reserve 2 GiB of address space: {err}");
+            CHUNK_MAPS.with_borrow_mut(std::collections::VecDeque::clear);
+            return;
+        }
+        assert_eq!(bases.len(), 2);
+        for base in bases {
+            assert!(!is_mapped(base), "chunk at {base:#x} still mapped");
+        }
+    }
+
+    #[test]
+    fn an_added_entry_refused_as_the_session_ends_is_only_retired() {
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        if !nop_results_supported(&mut io) {
+            return;
+        }
+        // Entry 1 is held, so the fetch on entry 0 grows the queue
+        let ring = growing_ring(&[0], 2, 4, 8192);
+        set_in_kernel(&ring, 0, 0);
+        fake_fetch(
+            &ring.entries[0],
+            100,
+            fuse_opcode::FUSE_GETATTR,
+            &[0; 16],
+            &[],
+        );
+        io.push_or_submit(&ring.wake_sqe()).unwrap();
+        io.push_or_submit(&nop_with_result(user_data(0, 0), 0))
+            .unwrap();
+        // The request is parked, and the session tears down once the entries were added, so
+        // the ring leaves as soon as the refused REGISTERs are back
+        let mut parked = Vec::new();
+        let mut handler = |commit: RingCommit, _: &[u8]| {
+            commit.reply_created();
+            commit.ring.live.lock().shutdown = true;
+            parked.push(commit);
+        };
+        ring.ring_thread.set(thread::current().id()).ok();
+        ring.serve(&mut io, &mut handler).unwrap();
+        let live = ring.live.lock();
+        assert!(live.exited);
+        assert!(live.fatal.is_none(), "{:?}", live.fatal);
+        assert_eq!((live.in_kernel, live.outstanding), (0, 1));
+        drop(live);
+        assert!(
+            !ring.growth.lock().queues[0].stopped,
+            "refused because the session ended, not for growing"
+        );
+        assert_eq!(ring.entries.len(), 4);
+        assert_eq!(state_name(&ring.entries[2]), "Dead");
+        assert_eq!(state_name(&ring.entries[3]), "Dead");
+        assert_eq!(state_name(&ring.entries[0]), "Dispatched");
+        let commit = parked.pop().unwrap();
+        assert_eq!(commit.idx, 0);
+        commit.commit_errno(Errno::EIO);
+        assert_eq!(
+            state_name(&ring.entries[0]),
+            "Dead",
+            "dropped after the exit"
+        );
+    }
+
+    #[test]
+    fn drop_unmaps_added_chunks_only_when_nothing_is_in_the_kernel() {
+        let _serial = UNMAP_CHECK.lock();
+        let Some(mut io) = try_ring_io(8, 16) else {
+            return;
+        };
+        io.enable().unwrap();
+        for pending in [1, 0] {
+            let ring = match Ring::new(7, true, not_fuse(), &[0], 2, 3, 1 << 30) {
+                Ok(ring) => ring,
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                    eprintln!("skipping: cannot reserve 3 GiB of address space: {e}");
+                    return;
+                }
+                Err(e) => panic!("Ring::new: {e}"),
+            };
+            set_in_kernel(&ring, 0, 0);
+            ring.grow_ahead(&mut io, 0, 1).unwrap();
+            let bases = [0, 2].map(|idx| ring.entries[idx].base.0.as_ptr() as usize);
+            assert!(bases.iter().all(|&base| is_mapped(base)));
+            assert_eq!(ring.reserved_bytes(), 3 * (page_size::get() + (1 << 30)));
+            ring.live.lock().in_kernel = pending;
+            drop(ring);
+            assert_eq!(bases.map(is_mapped), [pending == 1; 2], "pending {pending}");
+        }
     }
 
     #[test]
