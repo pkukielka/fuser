@@ -72,6 +72,7 @@ impl RingSet {
         n_threads: usize,
         depth: u32,
         payload_cap: usize,
+        pin: bool,
     ) -> io::Result<Self> {
         let n_queues = possible_cpus().map_err(|err| {
             io::Error::other(format!("the possible CPU count is unknown ({err})"))
@@ -96,7 +97,7 @@ impl RingSet {
         // With a ring for every queue, each ring serves the requests of one CPU, which the
         // kernel queues there: run its thread on that CPU, so a request is served where it was
         // made instead of waking another CPU (and, in a VM, another vCPU) twice a request
-        let pinned = rings.len() == usize::from(n_queues);
+        let pinned = pin && rings.len() == usize::from(n_queues);
         let mut bodies = Vec::new();
         for (index, qids) in rings.into_iter().enumerate() {
             let cpu = pinned.then(|| qids[0]);
@@ -342,13 +343,13 @@ mod test {
         let device = Arc::new(DevFuse(fs::File::open("/dev/zero").unwrap()));
         let queues = usize::from(possible_cpus().unwrap());
         let depth = (IORING_MAX_ENTRIES / queues + 1) as u32;
-        let err = RingSet::new(device.clone(), true, 1, depth, 8192).unwrap_err();
+        let err = RingSet::new(device.clone(), true, 1, depth, 8192, true).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with(&format!("{queues} queues x depth {depth} exceed")),
             "{err}"
         );
-        assert!(RingSet::new(device, true, 1, u32::MAX, 8192).is_err());
+        assert!(RingSet::new(device, true, 1, u32::MAX, 8192, true).is_err());
     }
 
     #[test]

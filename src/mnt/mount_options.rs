@@ -71,6 +71,11 @@ pub struct Config {
     /// (73 per queue on a 448-CPU machine with one ring); a larger product falls back to
     /// `/dev/fuse` with a warning.
     pub io_uring_queue_depth: u32,
+    /// Whether to pin each ring's thread to the CPU whose queue it serves, when there is a ring
+    /// per possible CPU (default `true`; otherwise rings are never pinned). Threads and
+    /// processes a callback starts inherit its thread's CPU set, so a filesystem that starts
+    /// them from callbacks may turn this off rather than reset each one's affinity.
+    pub io_uring_pin: bool,
 }
 
 impl Default for Config {
@@ -83,6 +88,7 @@ impl Default for Config {
             io_uring: false,
             io_uring_rings: None,
             io_uring_queue_depth: 8,
+            io_uring_pin: true,
         }
     }
 }

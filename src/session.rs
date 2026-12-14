@@ -559,6 +559,7 @@ impl<FS: Filesystem> Session<FS> {
             n_rings,
             self.config.io_uring_queue_depth,
             payload_cap,
+            self.config.io_uring_pin,
         )
     }
 
